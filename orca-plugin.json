@@ -1,9 +1,14 @@
 {
   "manifestVersion": 2,
-  "id": "orca-game-hall",
+  "id": "lan-game-hall",
   "name": "Orca Game Hall",
   "version": "0.1.0",
-  "description": "Pure LAN face-to-face Gomoku and Dou Dizhu game hall inside Orca — zero external servers, invite-code direct connect.",
+  "description": "Pure LAN face-to-face Gomoku and Dou Dizhu game hall inside Orca — zero external servers, AES-256-GCM encrypted invite-code direct connect.",
+  "author": {
+    "name": "575571371liu",
+    "url": "https://github.com/575571371liu"
+  },
+  "repository": "https://github.com/575571371liu/orca-game-hall",
   "license": "MIT",
   "engines": {
     "orca": ">=1.4.291"

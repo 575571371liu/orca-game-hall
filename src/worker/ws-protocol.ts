@@ -1,4 +1,4 @@
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { createServer, type IncomingMessage, type Server } from 'node:http'
 import { connect, type AddressInfo, type Socket } from 'node:net'
@@ -7,6 +7,14 @@ import {
   isAllowedPeerAddress,
   isValidPinFormat
 } from '../shared/network-policy'
+import {
+  computeHandshakeToken,
+  decryptPayload,
+  deriveLanCryptoKeys,
+  encryptPayload,
+  verifyHandshakeToken,
+  type LanCryptoKeys
+} from './lan-crypto'
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 const MAX_FRAME_PAYLOAD = 256 * 1024 // 256 KiB safety cap
@@ -25,14 +33,7 @@ function computeAcceptKey(secWebSocketKey: string): string {
   return createHash('sha1').update(secWebSocketKey + WS_GUID).digest('base64')
 }
 
-function constantTimePinEqual(a: string, b: string): boolean {
-  const bufA = Buffer.from(a.trim().toUpperCase(), 'utf8')
-  const bufB = Buffer.from(b.trim().toUpperCase(), 'utf8')
-  if (bufA.length !== bufB.length || bufA.length === 0) return false
-  return timingSafeEqual(bufA, bufB)
-}
-
-function encodeWsFrame(opcode: number, payload: Buffer, mask: boolean): Buffer {
+export function encodeWsFrame(opcode: number, payload: Buffer, mask: boolean): Buffer {
   const len = payload.length
   let headerLen = 2
   if (len >= 126 && len <= 0xffff) headerLen += 2
@@ -72,12 +73,14 @@ function encodeWsFrame(opcode: number, payload: Buffer, mask: boolean): Buffer {
 }
 
 /**
- * RFC 6455 WebSocket connection over a raw Node.js TCP socket.
- * Emits: 'message' (text: string), 'close' (code: number, reason: string), 'error' (err: Error).
+ * RFC 6455 WebSocket connection over a raw Node.js TCP socket with
+ * mandatory AES-256-GCM authenticated encryption on every application frame.
+ * Emits: 'message' (plaintext: string), 'close' (code: number, reason: string), 'error' (err: Error).
  */
 export class WsConnection extends EventEmitter {
   private readonly socket: Socket
   private readonly isServer: boolean
+  private readonly cipherKey: Buffer
   private buffer: Buffer = Buffer.alloc(0)
   private fragmentOpcode: number | null = null
   private fragmentChunks: Buffer[] = []
@@ -88,10 +91,11 @@ export class WsConnection extends EventEmitter {
 
   readonly remoteAddress: string
 
-  constructor(socket: Socket, isServer: boolean, initialBytes?: Buffer) {
+  constructor(socket: Socket, isServer: boolean, cipherKey: Buffer, initialBytes?: Buffer) {
     super()
     this.socket = socket
     this.isServer = isServer
+    this.cipherKey = cipherKey
     this.remoteAddress = socket.remoteAddress ?? ''
 
     socket.setNoDelay(true)
@@ -123,17 +127,24 @@ export class WsConnection extends EventEmitter {
     return !this.closed && !this.socket.destroyed
   }
 
+  /** Encrypt plaintext with AES-256-GCM and send as an opaque binary WebSocket frame. */
   sendText(text: string): void {
     if (!this.isOpen) return
-    const payload = Buffer.from(text, 'utf8')
-    if (payload.length > MAX_FRAME_PAYLOAD) {
-      throw new WsProtocolError('TOO_LARGE', 'WebSocket payload exceeds 256 KiB limit')
+    const encrypted = encryptPayload(this.cipherKey, text)
+    if (encrypted.length > MAX_FRAME_PAYLOAD) {
+      throw new WsProtocolError('TOO_LARGE', 'Encrypted WebSocket payload exceeds 256 KiB limit')
     }
-    this.writeRaw(encodeWsFrame(0x1, payload, !this.isServer))
+    this.writeRaw(encodeWsFrame(0x2, encrypted, !this.isServer))
   }
 
   sendJson(data: unknown): void {
     this.sendText(JSON.stringify(data))
+  }
+
+  /** Low-level raw frame write (used for testing tamper rejection). */
+  sendRawFrame(opcode: number, payload: Buffer): void {
+    if (!this.isOpen) return
+    this.writeRaw(encodeWsFrame(opcode, payload, !this.isServer))
   }
 
   close(code = 1000, reason = ''): void {
@@ -171,7 +182,7 @@ export class WsConnection extends EventEmitter {
         return
       }
       if (!this.alive) {
-        this.close(1001, 'heartbeat timeout')
+        this.close(1001, 'timeout')
         return
       }
       this.alive = false
@@ -211,7 +222,7 @@ export class WsConnection extends EventEmitter {
       let offset = 2
 
       if (this.isServer && !masked) {
-        this.close(1002, 'client frames must be masked')
+        this.close(1002, 'protocol error')
         return
       }
 
@@ -228,7 +239,7 @@ export class WsConnection extends EventEmitter {
       }
 
       if (payloadLen > MAX_FRAME_PAYLOAD) {
-        this.close(1009, 'message too large')
+        this.close(1009, 'too large')
         return
       }
 
@@ -236,7 +247,7 @@ export class WsConnection extends EventEmitter {
       const totalFrameLen = offset + maskLen + payloadLen
       if (this.buffer.length < totalFrameLen) return
 
-      let payload = Buffer.allocUnsafe(payloadLen)
+      const payload = Buffer.allocUnsafe(payloadLen)
       if (masked) {
         const maskKey = this.buffer.subarray(offset, offset + 4)
         const dataStart = offset + 4
@@ -249,6 +260,16 @@ export class WsConnection extends EventEmitter {
 
       this.buffer = this.buffer.subarray(totalFrameLen)
       this.handleFrame(fin, opcode, payload)
+    }
+  }
+
+  private deliverEncryptedMessage(envelope: Buffer): void {
+    try {
+      const plaintext = decryptPayload(this.cipherKey, envelope)
+      this.emit('message', plaintext)
+    } catch {
+      this.emit('error', new WsProtocolError('DECRYPT_FAILED', 'Ciphertext authentication failed'))
+      this.close(1008, 'authentication failed')
     }
   }
 
@@ -267,21 +288,24 @@ export class WsConnection extends EventEmitter {
       return
     }
     if (opcode === 0x9) {
-      // Ping -> reply with Pong
       this.writeRaw(encodeWsFrame(0xa, payload, !this.isServer))
       return
     }
     if (opcode === 0xa) {
-      // Pong
       return
     }
 
-    // Data frames
-    if (opcode === 0x1 || opcode === 0x2) {
+    // Refuse plaintext text frames: all application payloads MUST be AES-256-GCM binary frames
+    if (opcode === 0x1) {
+      this.emit('error', new WsProtocolError('PLAINTEXT_REJECTED', 'Unencrypted frame rejected'))
+      this.close(1008, 'encryption required')
+      return
+    }
+
+    // Binary encrypted data frames
+    if (opcode === 0x2) {
       if (fin) {
-        if (opcode === 0x1) {
-          this.emit('message', payload.toString('utf8'))
-        }
+        this.deliverEncryptedMessage(payload)
       } else {
         this.fragmentOpcode = opcode
         this.fragmentChunks = [payload]
@@ -291,25 +315,22 @@ export class WsConnection extends EventEmitter {
     }
 
     if (opcode === 0x0) {
-      if (this.fragmentOpcode === null) {
-        this.close(1002, 'unexpected continuation frame')
+      if (this.fragmentOpcode !== 0x2) {
+        this.close(1002, 'unexpected continuation')
         return
       }
       this.fragmentSize += payload.length
       if (this.fragmentSize > MAX_FRAME_PAYLOAD) {
-        this.close(1009, 'fragmented message too large')
+        this.close(1009, 'too large')
         return
       }
       this.fragmentChunks.push(payload)
       if (fin) {
         const full = Buffer.concat(this.fragmentChunks)
-        const op = this.fragmentOpcode
         this.fragmentOpcode = null
         this.fragmentChunks = []
         this.fragmentSize = 0
-        if (op === 0x1) {
-          this.emit('message', full.toString('utf8'))
-        }
+        this.deliverEncryptedMessage(full)
       }
       return
     }
@@ -327,12 +348,14 @@ export interface LanWsServerOptions {
 /**
  * Strict private-LAN RFC 6455 WebSocket server:
  * - Rejects non-private/non-loopback remote IPs with HTTP 403 before WS upgrade.
- * - Rejects missing or mismatched PIN with HTTP 401 before WS upgrade.
- * - Rejects plain HTTP requests with HTTP 426.
+ * - Verifies per-connection HMAC-SHA256(handshakeKey, Sec-WebSocket-Key) in Authorization: Bearer
+ *   header (never transmits raw PIN on wire) and rejects invalid auth with HTTP 401.
+ * - Uses neutral `/ws` path and neutral HTTP responses with zero game/app fingerprints.
+ * - Encrypts/authenticates every application frame with AES-256-GCM.
  */
 export class LanWebSocketServer extends EventEmitter {
   private readonly server: Server
-  private readonly pin: string
+  private readonly keys: LanCryptoKeys
   private readonly connections = new Set<WsConnection>()
   private boundPort = 0
 
@@ -341,7 +364,7 @@ export class LanWebSocketServer extends EventEmitter {
     if (!isValidPinFormat(options.pin)) {
       throw new WsProtocolError('INVALID_PIN', 'Server PIN must be 4-16 alphanumeric characters')
     }
-    this.pin = options.pin.toUpperCase()
+    this.keys = deriveLanCryptoKeys(options.pin)
 
     this.server = createServer((_req, res) => {
       res.writeHead(426, { 'Content-Type': 'text/plain', Connection: 'close' })
@@ -385,7 +408,7 @@ export class LanWebSocketServer extends EventEmitter {
 
   async close(): Promise<void> {
     for (const conn of [...this.connections]) {
-      conn.close(1001, 'server shutting down')
+      conn.close(1001, 'shutdown')
     }
     this.connections.clear()
     if (!this.server.listening) return
@@ -413,32 +436,31 @@ export class LanWebSocketServer extends EventEmitter {
   private handleUpgrade(req: IncomingMessage, socket: Socket, head: Buffer): void {
     // 1. Strict private-LAN peer allowlist check
     if (!isAllowedPeerAddress(socket.remoteAddress)) {
-      this.rejectUpgrade(socket, 403, 'Forbidden: non-private LAN peer rejected')
+      this.rejectUpgrade(socket, 403, 'Forbidden')
       return
     }
 
-    // 2. Strict WebSocket upgrade headers check
+    // 2. Neutral path & WebSocket upgrade headers check
+    const rawPath = (req.url ?? '/').split('?')[0]
     const upgradeHeader = String(req.headers.upgrade ?? '').toLowerCase()
     const wsKey = req.headers['sec-websocket-key']
-    if (upgradeHeader !== 'websocket' || typeof wsKey !== 'string' || !wsKey.trim()) {
-      this.rejectUpgrade(socket, 400, 'Bad Request: invalid WebSocket upgrade')
+    if (
+      rawPath !== '/ws' ||
+      upgradeHeader !== 'websocket' ||
+      typeof wsKey !== 'string' ||
+      !wsKey.trim()
+    ) {
+      this.rejectUpgrade(socket, 400, 'Bad Request')
       return
     }
 
-    // 3. Strict one-time PIN check (query ?pin=... or header x-orca-hall-pin)
-    let providedPin = ''
-    try {
-      const url = new URL(req.url ?? '/', 'http://127.0.0.1')
-      providedPin = url.searchParams.get('pin') ?? ''
-    } catch {
-      providedPin = ''
-    }
-    if (!providedPin && typeof req.headers['x-orca-hall-pin'] === 'string') {
-      providedPin = req.headers['x-orca-hall-pin']
-    }
+    // 3. Constant-time per-connection HMAC-SHA256 bearer verification (raw PIN never sent on wire)
+    const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : ''
+    const bearerMatch = /^Bearer\s+(.+)$/i.exec(authHeader.trim())
+    const presentedToken = bearerMatch ? bearerMatch[1].trim() : ''
 
-    if (!constantTimePinEqual(providedPin, this.pin)) {
-      this.rejectUpgrade(socket, 401, 'Unauthorized: invalid invite PIN')
+    if (!verifyHandshakeToken(this.keys.handshakeKey, wsKey, presentedToken)) {
+      this.rejectUpgrade(socket, 401, 'Unauthorized')
       return
     }
 
@@ -451,7 +473,7 @@ export class LanWebSocketServer extends EventEmitter {
         `Sec-WebSocket-Accept: ${acceptKey}\r\n\r\n`
     )
 
-    const conn = new WsConnection(socket, true, head)
+    const conn = new WsConnection(socket, true, this.keys.cipherKey, head)
     this.connections.add(conn)
     conn.once('close', () => {
       this.connections.delete(conn)
@@ -468,7 +490,7 @@ export interface ConnectLanWsOptions {
 }
 
 /**
- * Dial a LAN Game Hall WebSocket server.
+ * Dial a LAN WebSocket server with de-fingerprinted handshake and mandatory AES-256-GCM framing.
  * Enforces private-IP / loopback allowlist BEFORE opening any TCP socket.
  */
 export async function connectLanWebSocket(options: ConnectLanWsOptions): Promise<WsConnection> {
@@ -481,9 +503,11 @@ export async function connectLanWebSocket(options: ConnectLanWsOptions): Promise
     throw new WsProtocolError('INVALID_PIN', 'PIN must be 4-16 alphanumeric characters')
   }
 
+  const keys = deriveLanCryptoKeys(cleanPin)
   const timeoutMs = options.timeoutMs ?? 6_000
   const wsKey = randomBytes(16).toString('base64')
   const expectedAccept = computeAcceptKey(wsKey)
+  const authToken = computeHandshakeToken(keys.handshakeKey, wsKey)
 
   return await new Promise<WsConnection>((resolve, reject) => {
     let settled = false
@@ -517,13 +541,13 @@ export async function connectLanWebSocket(options: ConnectLanWsOptions): Promise
 
     const onConnect = () => {
       const request =
-        `GET /ws?pin=${encodeURIComponent(cleanPin)} HTTP/1.1\r\n` +
+        'GET /ws HTTP/1.1\r\n' +
         `Host: ${safeHost}:${options.port}\r\n` +
         'Upgrade: websocket\r\n' +
         'Connection: Upgrade\r\n' +
         `Sec-WebSocket-Key: ${wsKey}\r\n` +
         'Sec-WebSocket-Version: 13\r\n' +
-        `X-Orca-Hall-Pin: ${cleanPin}\r\n\r\n`
+        `Authorization: Bearer ${authToken}\r\n\r\n`
       socket.write(request)
     }
 
@@ -574,7 +598,7 @@ export async function connectLanWebSocket(options: ConnectLanWsOptions): Promise
 
       settled = true
       cleanupHandshakeListeners()
-      const conn = new WsConnection(socket, false, trailing)
+      const conn = new WsConnection(socket, false, keys.cipherKey, trailing)
       resolve(conn)
     }
 

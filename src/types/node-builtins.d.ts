@@ -62,6 +62,13 @@ declare module 'node:net' {
     timeout?: number
   }
 
+  export interface TcpServer extends EventEmitter {
+    listen(port?: number, hostname?: string, listeningListener?: () => void): this
+    close(callback?: (err?: Error) => void): this
+    address(): AddressInfo | string | null
+  }
+
+  export function createServer(connectionListener?: (socket: Socket) => void): TcpServer
   export function connect(options: NetConnectOpts, connectionListener?: () => void): Socket
   export function isIPv4(input: string): boolean
   export function isIPv6(input: string): boolean
@@ -103,7 +110,34 @@ declare module 'node:crypto' {
     digest(encoding: 'base64' | 'hex'): string
     digest(): Buffer
   }
+  export interface Hmac {
+    update(data: string | Uint8Array): this
+    digest(encoding: 'base64' | 'hex'): string
+    digest(): Buffer
+  }
+  export interface CipherGCM {
+    setAAD(buffer: Uint8Array): this
+    update(data: Uint8Array): Buffer
+    final(): Buffer
+    getAuthTag(): Buffer
+  }
+  export interface DecipherGCM {
+    setAAD(buffer: Uint8Array): this
+    setAuthTag(buffer: Uint8Array): this
+    update(data: Uint8Array): Buffer
+    final(): Buffer
+  }
   export function createHash(algorithm: string): Hash
+  export function createHmac(algorithm: string, key: string | Uint8Array): Hmac
+  export function createCipheriv(algorithm: 'aes-256-gcm', key: Uint8Array, iv: Uint8Array): CipherGCM
+  export function createDecipheriv(algorithm: 'aes-256-gcm', key: Uint8Array, iv: Uint8Array): DecipherGCM
+  export function hkdfSync(
+    digest: string,
+    ikm: string | Uint8Array,
+    salt: string | Uint8Array,
+    info: string | Uint8Array,
+    keylen: number
+  ): ArrayBuffer
   export function randomBytes(size: number): Buffer
   export function randomInt(min: number, max: number): number
   export function randomUUID(): string
