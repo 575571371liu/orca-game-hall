@@ -2,21 +2,27 @@
 
 Pure LAN face-to-face **Gomoku (五子棋)** and **Dou Dizhu (斗地主)** board & card game hall plugin for Orca.
 
-## Install in Orca
+## 安装并打开游戏大厅
 
-Install directly from GitHub:
+先在终端运行：
 
 ```sh
 orca plugin install https://github.com/575571371liu/orca-game-hall
 ```
 
-Or load a local checkout for development:
+首次安装时，Orca 会列出申请的权限。`trusted-worker` 会以你的用户权限运行 Node.js 代码。确认信任发布者后，复制终端最后一行给出的 `orca plugin install … --approve …` 命令，使用它给出的审批指纹。
+
+安装完成后，运行以下命令打开右侧边栏的 **Game Hall**。也可以把它用 `&&` 接在授权安装命令后面。
+
+```sh
+orca plugin open '575571371liu.lan-game-hall' --panel 'hall'
+```
+
+## 本地开发
 
 ```sh
 orca plugin dev load /path/to/orca-game-hall
 ```
-
-Follow the approval prompt printed by Orca to grant the `trusted-worker` profile and the 3 minimal capabilities (`storage:own`, `settings:own`, `notifications:show`).
 
 ## Office Intranet Security & Wire Encryption
 
