@@ -1,0 +1,85 @@
+{
+  "manifestVersion": 2,
+  "id": "orca-game-hall",
+  "name": "Orca Game Hall",
+  "version": "0.1.0",
+  "description": "Pure LAN face-to-face Gomoku and Dou Dizhu game hall inside Orca — zero external servers, invite-code direct connect.",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.291"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker/index.ts",
+  "capabilities": [
+    { "kind": "storage:own" },
+    { "kind": "settings:own" },
+    { "kind": "notifications:show" }
+  ],
+  "contributes": {
+    "panels": [
+      {
+        "id": "hall",
+        "title": "Game Hall",
+        "icon": "blocks",
+        "entry": "src/panel/index.ts",
+        "ui": "html",
+        "whenHidden": "keep"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "hall-status",
+        "text": "Game Hall",
+        "icon": "blocks",
+        "tone": "neutral",
+        "tooltip": "Orca Game Hall — Pure LAN multiplayer (Gomoku & Dou Dizhu)",
+        "command": "game-hall.open"
+      }
+    ],
+    "commands": [
+      {
+        "id": "game-hall.open",
+        "title": "Orca Game Hall: Show Status"
+      },
+      {
+        "id": "game-hall.toggle-compact",
+        "title": "Orca Game Hall: Toggle Compact Mode"
+      }
+    ],
+    "settings": [
+      {
+        "key": "nickname",
+        "title": "Player Nickname",
+        "description": "Display name shown to coworkers in the LAN Game Hall (leave empty to use OS username).",
+        "type": "string",
+        "default": "",
+        "maxLength": 24,
+        "placeholder": "e.g. Alex"
+      },
+      {
+        "key": "preferredPort",
+        "title": "Preferred Host Port",
+        "description": "Local port when hosting a LAN Hall. Use 0 for an automatic high port, or 1024-65535.",
+        "type": "integer",
+        "default": 0,
+        "minimum": 0,
+        "maximum": 65535
+      },
+      {
+        "key": "turnNotifications",
+        "title": "Turn Notifications",
+        "description": "Show a desktop notification when it becomes your turn while connected to a room.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "compactMode",
+        "title": "Compact Mode by Default",
+        "description": "Start the Game Hall panel in low-profile compact mode.",
+        "type": "boolean",
+        "default": false
+      }
+    ]
+  }
+}
